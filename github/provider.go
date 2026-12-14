@@ -603,17 +603,10 @@ func configureProviderMeta(ctx context.Context, version string, c *Config) (*Own
 		}
 
 		if c.AppID != nil {
-			appSource, err := ghclient.NewAppSource(*c.AppID, c.AppPEM, ghclient.SourceOptions{
-				BaseURL:   c.BaseURL.String(),
-				IsGHES:    c.IsGHES,
-				UserAgent: fmt.Sprintf("%s/%s (+%s; go/%s; os/%s; arch/%s)", providerName, version, providerURL, runtime.Version(), runtime.GOOS, runtime.GOARCH),
-				Retry: ghclient.RetryOptions{
-					Max:     c.MaxRetries,
-					WaitMin: c.RetryDelay,
-					WaitMax: c.RetryDelay,
-					Jitter:  c.RetryDelay / 2,
-				},
-			})
+			// The legacy client authenticates with a single installation token. The app source provides clients
+			// for other installations of the same app, such as an organization created by an enterprise
+			// installation. It has no cache between runs, like the legacy client.
+			appSource, err := ghclient.NewAppSource(*c.AppID, c.AppPEM, c.sourceOptions(version))
 			if err != nil {
 				return nil, fmt.Errorf("failed to create app source: %w", err)
 			}
@@ -629,20 +622,10 @@ func configureProviderMeta(ctx context.Context, version string, c *Config) (*Own
 			cacheBasePath = filepath.Join(c.CachePath, "terraform-provider-github")
 		}
 
-		options := ghclient.SourceOptions{
-			BaseURL:   c.BaseURL.String(),
-			IsGHES:    c.IsGHES,
-			UserAgent: fmt.Sprintf("%s/%s (+%s; go/%s; os/%s; arch/%s)", providerName, version, providerURL, runtime.Version(), runtime.GOOS, runtime.GOARCH),
-			Cache: ghclient.CacheOptions{
-				Enabled:  true,
-				BasePath: cacheBasePath,
-			},
-			Retry: ghclient.RetryOptions{
-				Max:     c.MaxRetries,
-				WaitMin: c.RetryDelay,
-				WaitMax: c.RetryDelay,
-				Jitter:  c.RetryDelay / 2,
-			},
+		options := c.sourceOptions(version)
+		options.Cache = ghclient.CacheOptions{
+			Enabled:  true,
+			BasePath: cacheBasePath,
 		}
 
 		var source ghclient.Source
@@ -694,6 +677,21 @@ func configureProviderMeta(ctx context.Context, version string, c *Config) (*Own
 	}
 
 	return owner, nil
+}
+
+// sourceOptions returns the options for a ghclient source, without caching.
+func (c *Config) sourceOptions(version string) ghclient.SourceOptions {
+	return ghclient.SourceOptions{
+		BaseURL:   c.BaseURL.String(),
+		IsGHES:    c.IsGHES,
+		UserAgent: fmt.Sprintf("%s/%s (+%s; go/%s; os/%s; arch/%s)", providerName, version, providerURL, runtime.Version(), runtime.GOOS, runtime.GOARCH),
+		Retry: ghclient.RetryOptions{
+			Max:     c.MaxRetries,
+			WaitMin: c.RetryDelay,
+			WaitMax: c.RetryDelay,
+			Jitter:  c.RetryDelay / 2,
+		},
+	}
 }
 
 // ghCLIHostFromAPIHost maps an API hostname to the corresponding

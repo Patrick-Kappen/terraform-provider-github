@@ -158,6 +158,14 @@ func (s *appSource) OwnerGraphQLClient(ctx context.Context, owner string) (*gith
 	return c, nil
 }
 
+// ForgetOwner drops the cached clients for the specified owner, so the next call looks up its installation
+// again. Use it after the installation of an owner has changed, for example when the app was installed on
+// a new organization or when the organization was deleted.
+func (s *appSource) ForgetOwner(owner string) {
+	s.restClientCache.Remove(owner)
+	s.graphQLClientCache.Remove(owner)
+}
+
 // GetInstallationID retrieves the installation ID for the specified owner (which can be either a user or an organization). It first attempts to find an organization installation, and if that fails, it tries to find a user installation. If neither is found, it returns an error.
 func (s *appSource) GetInstallationID(ctx context.Context, owner string) (*int64, error) {
 	appClient, err := s.RESTClient()

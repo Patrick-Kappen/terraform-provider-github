@@ -18,7 +18,41 @@ organization-level operations. The app needs these permissions:
 - Enterprise: "Enterprise organizations" (write) and "Enterprise organization installations" (write)
 - Organization: "Administration" (write) and "Members" (write)
 
-Organizations that already exist must have the app installed before they can be imported or managed.
+Configure the provider with the installation of the app on the enterprise:
+
+```hcl
+provider "github" {
+  # The provider looks up the owner when it starts, so this must be an existing user or organization,
+  # not the enterprise slug.
+  owner = "some-existing-org"
+
+  app_auth {
+    id              = var.app_id
+    installation_id = var.enterprise_installation_id # the installation on the enterprise
+    pem_file        = var.app_private_key
+  }
+}
+```
+
+This requires the default `legacy_client = true`; the new client implementation does not support
+enterprise installations yet.
+
+The app is installed on a new organization with access to all repositories. GitHub only allows an installation
+without repository access when the app requests no repository permissions.
+
+With a GitHub App, owners in `admin_logins` are added through the installation on the organization. In an
+enterprise with managed users they become owners immediately; otherwise they receive an invitation and are
+only listed as owners after they accept it.
+
+Organizations that already exist must have the app installed before they can be imported or managed. The
+app is never installed implicitly on an organization that this resource did not create: reading such an
+organization shows a warning, and updating or deleting it fails until the app is installed on it. A suspended
+installation is treated the same way; this resource never unsuspends it.
+
+If the app cannot be installed on a newly created organization, the apply shows a warning, the organization
+is kept in state with `app_setup_pending = true`, and the next `terraform apply` installs the app and applies
+the remaining settings. Destroying such an organization installs the app first, because the app can only
+delete the organization through that installation.
 
 ## Example Usage
 
@@ -50,6 +84,8 @@ The following additional attributes are exported:
 
 - `id` - The node ID of the organization for use with the v4 API.
 - `database_id` - The ID of the organization.
+- `app_installation_id` - The ID of the installation of the provider's GitHub App on the organization. Only set when the provider authenticates as a GitHub App.
+- `app_setup_pending` - Whether the GitHub App could not yet be set up on the organization after it was created. The next apply finishes the setup.
 
 ## Import
 
