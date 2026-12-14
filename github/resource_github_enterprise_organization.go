@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/google/go-github/v92/github"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/shurcooL/githubv4"
 )
@@ -42,6 +45,147 @@ func organizationClients(ctx context.Context, meta *Owner, orgName string) (*git
 	}
 
 	return v3, v4, nil
+}
+
+// installationPoll defines how long to wait for a new app installation to become visible.
+type installationPoll struct {
+	interval time.Duration
+	attempts int
+}
+
+var defaultInstallationPoll = installationPoll{interval: 2 * time.Second, attempts: 15}
+
+// ownerForgetter is implemented by app sources that cache clients per owner.
+type ownerForgetter interface {
+	ForgetOwner(owner string)
+}
+
+// forgetOrganizationClients drops cached clients for the organization, so a stale installation is not
+// reused after the app was installed on, or the organization was deleted from, the enterprise.
+func forgetOrganizationClients(meta *Owner, orgName string) {
+	if f, ok := meta.appSource.(ownerForgetter); ok {
+		f.ForgetOwner(orgName)
+	}
+}
+
+// appInstallationSuspendedError reports that the GitHub App is installed on the organization but suspended.
+// The resource never unsuspends an installation itself.
+type appInstallationSuspendedError struct {
+	orgName string
+}
+
+func (e *appInstallationSuspendedError) Error() string {
+	return fmt.Sprintf("the GitHub App installation on organization %q is suspended; unsuspend it before managing the organization with this resource", e.orgName)
+}
+
+// organizationInstallationID returns the ID of the installation of the authenticated GitHub App on the
+// organization, or 0 when the app is not installed there. A suspended installation is an
+// appInstallationSuspendedError.
+func organizationInstallationID(ctx context.Context, meta *Owner, orgName string) (int64, error) {
+	appClient, err := meta.appSource.RESTClient()
+	if err != nil {
+		return 0, err
+	}
+
+	installation, resp, err := appClient.Apps.GetOrganizationInstallation(ctx, orgName)
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("could not look up the GitHub App installation on organization %q: %w", orgName, err)
+	}
+	if installation.SuspendedAt != nil {
+		return 0, &appInstallationSuspendedError{orgName: orgName}
+	}
+
+	return installation.GetID(), nil
+}
+
+func errAppNotInstalled(orgName string) error {
+	return fmt.Errorf("the GitHub App is not installed on organization %q; install it on the organization before importing or managing it with this resource", orgName)
+}
+
+// requireAppOnOrganization returns an error when the authenticated GitHub App is not installed on the
+// organization. It never installs the app.
+func requireAppOnOrganization(ctx context.Context, meta *Owner, orgName string) error {
+	installationID, err := organizationInstallationID(ctx, meta, orgName)
+	if err != nil {
+		return err
+	}
+	if installationID == 0 {
+		return errAppNotInstalled(orgName)
+	}
+	return nil
+}
+
+// ensureAppOnOrganization installs the authenticated GitHub App on an enterprise-owned organization when it
+// is not installed yet, waits until the installation can be resolved, and returns its ID.
+func ensureAppOnOrganization(ctx context.Context, meta *Owner, enterpriseId, orgName string, poll installationPoll) (int64, error) {
+	installationID, err := organizationInstallationID(ctx, meta, orgName)
+	if err != nil || installationID != 0 {
+		return installationID, err
+	}
+
+	err = installAppOnOrganization(ctx, meta, enterpriseId, orgName)
+	if err != nil {
+		return 0, err
+	}
+	forgetOrganizationClients(meta, orgName)
+
+	for attempt := 1; attempt <= poll.attempts; attempt++ {
+		installationID, err = organizationInstallationID(ctx, meta, orgName)
+		if err != nil || installationID != 0 {
+			return installationID, err
+		}
+		tflog.Debug(ctx, "Waiting for the GitHub App installation on the organization", map[string]any{"org_name": orgName, "attempt": attempt})
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(poll.interval):
+		}
+	}
+
+	return 0, fmt.Errorf("GitHub App was installed on organization %q but the installation could not be resolved yet", orgName)
+}
+
+// finishAppSetup installs the GitHub App on an organization this resource created and applies the
+// organization-level settings that need that installation. It records the result in state.
+func finishAppSetup(ctx context.Context, data *schema.ResourceData, meta *Owner) error {
+	orgName := data.Get("name").(string)
+
+	installationID, err := ensureAppOnOrganization(ctx, meta, data.Get("enterprise_id").(string), orgName, defaultInstallationPoll)
+	if err != nil {
+		return err
+	}
+	if err := data.Set("app_installation_id", installationID); err != nil {
+		return err
+	}
+
+	v3, _, err := organizationClients(ctx, meta, orgName)
+	if err != nil {
+		return err
+	}
+
+	if description := data.Get("description").(string); description != "" {
+		_, _, err = v3.Organizations.Edit(ctx, orgName, &github.Organization{Description: new(description)})
+		if err != nil {
+			return err
+		}
+	}
+
+	return data.Set("app_setup_pending", false)
+}
+
+// customizeDiffEnterpriseOrganization plans the completion of an unfinished GitHub App setup, so that the
+// next apply runs Update even when the configuration did not change.
+func customizeDiffEnterpriseOrganization(_ context.Context, diff *schema.ResourceDiff, _ any) error {
+	if diff.Id() == "" || !diff.Get("app_setup_pending").(bool) {
+		return nil
+	}
+	if err := diff.SetNew("app_setup_pending", false); err != nil {
+		return err
+	}
+	return diff.SetNewComputed("app_installation_id")
 }
 
 // installAppOnOrganization installs the authenticated GitHub App on an enterprise-owned organization
@@ -87,17 +231,22 @@ func getEnterpriseSlug(ctx context.Context, v4 *githubv4.Client, enterpriseId st
 		return "", err
 	}
 
+	if query.Node.Enterprise.Slug == "" {
+		return "", fmt.Errorf("could not resolve enterprise_id %q to an enterprise", enterpriseId)
+	}
+
 	return string(query.Node.Enterprise.Slug), nil
 }
 
 func resourceGithubEnterpriseOrganization() *schema.Resource {
 	return &schema.Resource{
-		Create: resourceGithubEnterpriseOrganizationCreate,
-		Read:   resourceGithubEnterpriseOrganizationRead,
-		Delete: resourceGithubEnterpriseOrganizationDelete,
-		Update: resourceGithubEnterpriseOrganizationUpdate,
+		CreateContext: resourceGithubEnterpriseOrganizationCreate,
+		ReadContext:   resourceGithubEnterpriseOrganizationRead,
+		UpdateContext: resourceGithubEnterpriseOrganizationUpdate,
+		DeleteContext: resourceGithubEnterpriseOrganizationDelete,
+		CustomizeDiff: customizeDiffEnterpriseOrganization,
 		Importer: &schema.ResourceImporter{
-			State: resourceGithubEnterpriseOrganizationImport,
+			StateContext: resourceGithubEnterpriseOrganizationImport,
 		},
 		Schema: map[string]*schema.Schema{
 			"enterprise_id": {
@@ -117,10 +266,12 @@ func resourceGithubEnterpriseOrganization() *schema.Resource {
 				Description: "The database ID of the organization.",
 			},
 			"name": {
-				Type:        schema.TypeString,
-				Required:    true,
-				ForceNew:    true,
-				Description: "The name of the organization.",
+				Type:     schema.TypeString,
+				Required: true,
+				ForceNew: true,
+				// GitHub logins are case-insensitive. A difference in case only must not replace the organization.
+				DiffSuppressFunc: caseInsensitive(),
+				Description:      "The name of the organization. A difference in case only is not a change.",
 			},
 			"display_name": {
 				Type:        schema.TypeString,
@@ -145,11 +296,21 @@ func resourceGithubEnterpriseOrganization() *schema.Resource {
 				Required:    true,
 				Description: "The billing email address.",
 			},
+			"app_installation_id": {
+				Type:        schema.TypeInt,
+				Computed:    true,
+				Description: "The ID of the installation of the provider's GitHub App on the organization. Only set when the provider authenticates as a GitHub App.",
+			},
+			"app_setup_pending": {
+				Type:        schema.TypeBool,
+				Computed:    true,
+				Description: "Whether the GitHub App could not yet be installed on the organization after it was created. The next apply finishes the setup.",
+			},
 		},
 	}
 }
 
-func resourceGithubEnterpriseOrganizationCreate(data *schema.ResourceData, m any) error {
+func resourceGithubEnterpriseOrganizationCreate(ctx context.Context, data *schema.ResourceData, m any) diag.Diagnostics {
 	meta, _ := m.(*Owner)
 	var mutate struct {
 		CreateEnterpriseOrganization struct {
@@ -181,9 +342,9 @@ func resourceGithubEnterpriseOrganizationCreate(data *schema.ResourceData, m any
 		AdminLogins:  adminLogins,
 	}
 
-	err := v4.Mutate(context.Background(), &mutate, input, nil)
+	err := v4.Mutate(ctx, &mutate, input, nil)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 	data.SetId(fmt.Sprintf("%s", mutate.CreateEnterpriseOrganization.Organization.ID))
 
@@ -191,7 +352,7 @@ func resourceGithubEnterpriseOrganizationCreate(data *schema.ResourceData, m any
 	// unset until the next refresh, which breaks same-apply references such as
 	// github_enterprise_actions_runner_group.selected_organization_ids.
 	if err := data.Set("database_id", mutate.CreateEnterpriseOrganization.Organization.DatabaseId); err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
 	// We use the V3 api to set the description of the org, because there is no mutator in the V4 API to edit the org's
@@ -208,18 +369,21 @@ func resourceGithubEnterpriseOrganizationCreate(data *schema.ResourceData, m any
 	//
 	//It would be nice if there was an API available in github to enable a token for SSO.
 
-	ctx := context.Background()
 	orgName := data.Get("name").(string)
 
 	if meta.appSource != nil {
-		err = installAppOnOrganization(ctx, meta, data.Get("enterprise_id").(string), orgName)
+		err = finishAppSetup(ctx, data, meta)
 		if err != nil {
-			return err
+			// The organization exists, so returning an error would taint it and the next apply would delete
+			// and recreate it. Keep it in state, mark the setup as pending and warn; the next apply finishes it.
+			_ = data.Set("app_setup_pending", true)
+			return diag.Diagnostics{{
+				Severity: diag.Warning,
+				Summary:  fmt.Sprintf("Organization %q was created, but the GitHub App could not be set up on it", orgName),
+				Detail:   fmt.Sprintf("%s\n\nThe organization is kept in state. Run terraform apply again to install the app and apply the remaining settings.", err),
+			}}
 		}
-		v3, _, err = organizationClients(ctx, meta, orgName)
-		if err != nil {
-			return err
-		}
+		return nil
 	}
 
 	description := data.Get("description").(string)
@@ -232,23 +396,26 @@ func resourceGithubEnterpriseOrganizationCreate(data *schema.ResourceData, m any
 			},
 		)
 		if err != nil {
+			// The organization exists, so returning an error would taint it and the next apply would delete and
+			// recreate it. Clear the description in state instead, so the next plan shows the drift and retries.
+			_ = data.Set("description", "")
+			detail := fmt.Sprintf("%s\n\nThe organization is kept in state. Run terraform apply again to set the description.", err)
 			if isSAMLEnforcementError(err) {
-				// The org was created but we can't set description until the PAT is authorized.
-				// Clear it from state so next plan will show drift and retry after PAT authorization.
-				log.Printf("[WARN] Organization %q created but could not set description due to SAML enforcement. Authorize the PAT and run apply again.", orgName)
-				_ = data.Set("description", "")
-				return nil
+				detail = fmt.Sprintf("%s\n\nThe organization is kept in state. Authorize the token for SAML single sign-on and run terraform apply again to set the description.", err)
 			}
-			return err
+			return diag.Diagnostics{{
+				Severity: diag.Warning,
+				Summary:  fmt.Sprintf("Organization %q was created, but its description could not be set", orgName),
+				Detail:   detail,
+			}}
 		}
 	}
 	return nil
 }
 
-func resourceGithubEnterpriseOrganizationRead(data *schema.ResourceData, m any) error {
+func resourceGithubEnterpriseOrganizationRead(ctx context.Context, data *schema.ResourceData, m any) diag.Diagnostics {
 	meta, _ := m.(*Owner)
 	v4 := meta.v4client
-	ctx := context.Background()
 
 	var query struct {
 		Node struct {
@@ -265,58 +432,121 @@ func resourceGithubEnterpriseOrganizationRead(data *schema.ResourceData, m any) 
 	err := v4.Query(ctx, &query, map[string]any{"id": data.Id()})
 	if err != nil {
 		if strings.Contains(err.Error(), "Could not resolve to a node with the global id") {
-			log.Printf("[INFO] Removing organization (%s) from state because it no longer exists in GitHub", data.Id())
+			tflog.Info(ctx, "Removing organization from state because it no longer exists in GitHub", map[string]any{"id": data.Id()})
 			data.SetId("")
 			return nil
 		}
-		return err
+		return diag.FromErr(err)
 	}
 
 	err = data.Set("name", query.Node.Organization.Login)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
 	if query.Node.Organization.Name != query.Node.Organization.Login {
 		err = data.Set("display_name", query.Node.Organization.Name)
 		if err != nil {
-			return err
+			return diag.FromErr(err)
 		}
 	}
 
 	err = data.Set("database_id", query.Node.Organization.DatabaseId)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
 	err = data.Set("description", query.Node.Organization.Description)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
 	orgName := string(query.Node.Organization.Login)
+
+	if meta.appSource != nil {
+		installationID, err := organizationInstallationID(ctx, meta, orgName)
+		if suspended, ok := errors.AsType[*appInstallationSuspendedError](err); ok {
+			// Like a missing installation: keep the organization-level fields as they are in state.
+			return diag.Diagnostics{{
+				Severity: diag.Warning,
+				Summary:  fmt.Sprintf("The GitHub App installation on organization %q is suspended", orgName),
+				Detail:   suspended.Error() + ". admin_logins and billing_email are not refreshed.",
+			}}
+		}
+		if err != nil {
+			return diag.FromErr(err)
+		}
+		if err := data.Set("app_installation_id", installationID); err != nil {
+			return diag.FromErr(err)
+		}
+		if installationID == 0 {
+			// Without an installation the organization-level fields cannot be read. Keep them as they are in
+			// state; Update finishes the setup only when app_setup_pending is set.
+			detail := fmt.Sprintf("admin_logins and billing_email are not refreshed. Install the GitHub App on organization %q to manage it with this resource.", orgName)
+			if data.Get("app_setup_pending").(bool) {
+				detail = "admin_logins and billing_email are not refreshed. The next terraform apply installs the app and finishes the setup."
+			}
+			return diag.Diagnostics{{
+				Severity: diag.Warning,
+				Summary:  fmt.Sprintf("The GitHub App is not installed on organization %q", orgName),
+				Detail:   detail,
+			}}
+		}
+	}
+
 	orgV3, orgV4, err := organizationClients(ctx, meta, orgName)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
 	adminLogins, err := readOrganizationAdmins(ctx, orgV4, data.Id(), meta.maxPerPage)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
 	err = data.Set("admin_logins", schema.NewSet(schema.HashString, adminLogins))
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
-	// The GraphQL field organizationBillingEmail is not available to app installations; REST is.
-	org, _, err := orgV3.Organizations.Get(ctx, orgName)
+	billingEmail, err := readOrganizationBillingEmail(ctx, meta, orgV3, orgName, data.Id())
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
-	return data.Set("billing_email", org.GetBillingEmail())
+	return diag.FromErr(data.Set("billing_email", billingEmail))
+}
+
+// readOrganizationBillingEmail reads the billing email of the organization. The GraphQL field
+// organizationBillingEmail is not available to app installations, so a GitHub App reads it with REST. A token
+// keeps using GraphQL, so the permissions it needs do not change.
+func readOrganizationBillingEmail(ctx context.Context, meta *Owner, orgV3 *github.Client, orgName, orgId string) (string, error) {
+	if meta.appSource != nil {
+		org, _, err := orgV3.Organizations.Get(ctx, orgName)
+		if err != nil {
+			return "", err
+		}
+		// GitHub leaves the field out when the caller may not see it. Setting an empty value would plan a
+		// change on every run, so fail with the cause instead and keep the state.
+		if org.BillingEmail == nil {
+			return "", fmt.Errorf("GitHub did not return the billing email of organization %q; the GitHub App needs the \"Administration\" organization permission", orgName)
+		}
+		return org.GetBillingEmail(), nil
+	}
+
+	var query struct {
+		Node struct {
+			Organization struct {
+				OrganizationBillingEmail githubv4.String
+			} `graphql:"... on Organization"`
+		} `graphql:"node(id: $id)"`
+	}
+
+	err := meta.v4client.Query(ctx, &query, map[string]any{"id": orgId})
+	if err != nil {
+		return "", err
+	}
+	return string(query.Node.Organization.OrganizationBillingEmail), nil
 }
 
 func readOrganizationAdmins(ctx context.Context, v4 *githubv4.Client, orgId string, perPage int) ([]any, error) {
@@ -366,56 +596,83 @@ func readOrganizationAdmins(ctx context.Context, v4 *githubv4.Client, orgId stri
 	return adminLogins, nil
 }
 
-func resourceGithubEnterpriseOrganizationDelete(data *schema.ResourceData, m any) error {
+func resourceGithubEnterpriseOrganizationDelete(ctx context.Context, data *schema.ResourceData, m any) diag.Diagnostics {
 	meta, _ := m.(*Owner)
-	ctx := context.WithValue(context.Background(), ctxId, data.Id())
+	ctx = context.WithValue(ctx, ctxId, data.Id())
+	orgName := data.Get("name").(string)
 
-	v3, _, err := organizationClients(ctx, meta, data.Get("name").(string))
-	if err != nil {
-		return err
+	if meta.appSource != nil {
+		if data.Get("app_setup_pending").(bool) {
+			// This resource created the organization but could not install the app yet. The app can only
+			// delete the organization through an installation on it, so finish installing it first.
+			if _, err := ensureAppOnOrganization(ctx, meta, data.Get("enterprise_id").(string), orgName, defaultInstallationPoll); err != nil {
+				return diag.FromErr(err)
+			}
+		} else if err := requireAppOnOrganization(ctx, meta, orgName); err != nil {
+			return diag.FromErr(err)
+		}
 	}
 
-	_, err = v3.Organizations.Delete(ctx, data.Get("name").(string))
+	v3, _, err := organizationClients(ctx, meta, orgName)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	_, err = v3.Organizations.Delete(ctx, orgName)
 
 	// We expect the delete to return with a 202 Accepted error so ignore those
 	acceptedError := &github.AcceptedError{}
-	if errors.As(err, &acceptedError) {
+	if err == nil || errors.As(err, &acceptedError) {
+		// The installation is gone with the organization. A replacement with the same name in this run
+		// must not reuse the cached client.
+		forgetOrganizationClients(meta, orgName)
 		return nil
 	}
 
-	return err
+	return diag.FromErr(err)
 }
 
-func resourceGithubEnterpriseOrganizationImport(data *schema.ResourceData, m any) ([]*schema.ResourceData, error) {
+// resourceGithubEnterpriseOrganizationImport resolves the organization ID. Terraform reads the resource
+// after the import.
+func resourceGithubEnterpriseOrganizationImport(ctx context.Context, data *schema.ResourceData, m any) ([]*schema.ResourceData, error) {
 	meta, _ := m.(*Owner)
 	parts := strings.Split(data.Id(), "/")
 	if len(parts) != 2 {
 		return nil, fmt.Errorf("invalid ID specified: supplied ID must be written as <enterprise_slug>/<org_name>")
 	}
+	enterpriseSlug, orgName := parts[0], parts[1]
 
 	v4 := meta.v4client
-	ctx := context.Background()
 
-	enterpriseId, err := getEnterpriseID(ctx, v4, parts[0])
+	enterpriseId, err := getEnterpriseID(ctx, v4, enterpriseSlug)
 	if err != nil {
 		return nil, err
 	}
-	_ = data.Set("enterprise_id", enterpriseId)
 
 	// An enterprise app installation cannot resolve organizations by login, only through the enterprise.
-	orgId, err := getOrganizationId(ctx, v4, parts[1])
+	orgId, err := getOrganizationId(ctx, v4, orgName)
 	if err != nil {
-		orgId, err = getEnterpriseOrganizationId(ctx, v4, parts[0], parts[1])
+		var enterpriseErr error
+		orgId, enterpriseErr = getEnterpriseOrganizationId(ctx, v4, enterpriseSlug, orgName)
+		if enterpriseErr != nil {
+			return nil, errors.Join(err, enterpriseErr)
+		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	data.SetId(orgId)
 
-	err = resourceGithubEnterpriseOrganizationRead(data, meta)
-	if err != nil {
+	if meta.appSource != nil {
+		if err := requireAppOnOrganization(ctx, meta, orgName); err != nil {
+			return nil, err
+		}
+	}
+
+	data.SetId(orgId)
+	if err := data.Set("enterprise_id", enterpriseId); err != nil {
 		return nil, err
 	}
+	if err := data.Set("name", orgName); err != nil {
+		return nil, err
+	}
+
 	return []*schema.ResourceData{data}, nil
 }
 
@@ -434,6 +691,8 @@ func getOrganizationId(ctx context.Context, v4 *githubv4.Client, orgName string)
 }
 
 func getEnterpriseOrganizationId(ctx context.Context, v4 *githubv4.Client, enterpriseSlug, orgName string) (string, error) {
+	// The query argument is a search, not an exact match: "foo" also returns "foo-bar", in any order.
+	// Page through all results and compare the login exactly.
 	var query struct {
 		Enterprise struct {
 			Organizations struct {
@@ -441,22 +700,37 @@ func getEnterpriseOrganizationId(ctx context.Context, v4 *githubv4.Client, enter
 					Id    githubv4.String
 					Login githubv4.String
 				}
-			} `graphql:"organizations(first: 1, query: $orgName)"`
+				PageInfo struct {
+					HasNextPage githubv4.Boolean
+					EndCursor   githubv4.String
+				}
+			} `graphql:"organizations(first: 100, after: $cursor, query: $orgName)"`
 		} `graphql:"enterprise(slug: $slug)"`
 	}
 
-	err := v4.Query(ctx, &query, map[string]any{
+	variables := map[string]any{
 		"slug":    githubv4.String(enterpriseSlug),
 		"orgName": githubv4.String(orgName),
-	})
-	if err != nil {
-		return "", err
+		"cursor":  (*githubv4.String)(nil),
 	}
 
-	for _, node := range query.Enterprise.Organizations.Nodes {
-		if string(node.Login) == orgName {
-			return string(node.Id), nil
+	for {
+		err := v4.Query(ctx, &query, variables)
+		if err != nil {
+			return "", err
 		}
+
+		for _, node := range query.Enterprise.Organizations.Nodes {
+			// Logins are case-insensitive, but "foo" must still not match "foo-bar".
+			if strings.EqualFold(string(node.Login), orgName) {
+				return string(node.Id), nil
+			}
+		}
+
+		if !query.Enterprise.Organizations.PageInfo.HasNextPage {
+			break
+		}
+		variables["cursor"] = new(query.Enterprise.Organizations.PageInfo.EndCursor)
 	}
 
 	return "", fmt.Errorf("organization %q not found in enterprise %q", orgName, enterpriseSlug)
@@ -477,7 +751,7 @@ func updateDescription(ctx context.Context, data *schema.ResourceData, v3 *githu
 		if err != nil {
 			if isSAMLEnforcementError(err) {
 				// Reset state to old value so next plan shows drift
-				log.Printf("[WARN] Could not update description for %q due to SAML enforcement. Authorize the PAT and run apply again.", orgName)
+				tflog.Warn(ctx, "Could not update description due to SAML enforcement. Authorize the PAT and run apply again.", map[string]any{"org_name": orgName})
 				_ = data.Set("description", oldDesc)
 				return nil
 			}
@@ -502,7 +776,7 @@ func updateDisplayName(ctx context.Context, data *schema.ResourceData, v4 *githu
 		if err != nil {
 			if isSAMLEnforcementError(err) {
 				// Reset state to old value so next plan shows drift
-				log.Printf("[WARN] Could not update display_name for %q due to SAML enforcement. Authorize the PAT and run apply again.", orgName)
+				tflog.Warn(ctx, "Could not update display_name due to SAML enforcement. Authorize the PAT and run apply again.", map[string]any{"org_name": orgName})
 				_ = data.Set("display_name", oldDisplayName)
 				return nil
 			}
@@ -512,9 +786,9 @@ func updateDisplayName(ctx context.Context, data *schema.ResourceData, v4 *githu
 	return nil
 }
 
-func removeUsers(ctx context.Context, v3 *github.Client, v4 *githubv4.Client, toRemove []any, orgName string) error {
+func removeUsers(ctx context.Context, v3 *github.Client, toRemove []any, orgName string) error {
 	for _, user := range toRemove {
-		err := removeUser(ctx, v3, v4, user.(string), orgName)
+		err := removeUser(ctx, v3, user.(string), orgName)
 		if err != nil {
 			return err
 		}
@@ -522,63 +796,53 @@ func removeUsers(ctx context.Context, v3 *github.Client, v4 *githubv4.Client, to
 	return nil
 }
 
-func removeUser(ctx context.Context, v3 *github.Client, v4 *githubv4.Client, user, orgName string) error {
-	//How we remove an admin user from an enterprise organization depends on if the user is a member of any teams.
-	//If they are a member of any teams, we shouldn't delete them, instead we edit their membership role to be
-	//'MEMBER' instead of 'ADMIN'. If the user is not a member of any teams, then we remove from the org.
-
-	// First, use the v4 API to count how many teams the user is in
-	var query struct {
-		Organization struct {
-			Teams struct {
-				TotalCount githubv4.Int
-			} `graphql:"teams(first:1, userLogins:[$user])"`
-		} `graphql:"organization(login: $org)"`
-	}
-
-	err := v4.Query(
-		ctx,
-		&query,
-		map[string]any{
-			"org":  githubv4.String(orgName),
-			"user": githubv4.String(user),
-		},
-	)
+// removeUser takes the owner role from the user. The user stays a member of the organization: admin_logins
+// manages the owner role, not the membership. The membership comes from teams and, with Enterprise Managed
+// Users, from the identity provider. Removing it would also remove the access of the user to the repositories
+// of the organization, for example when the user is in no team yet.
+func removeUser(ctx context.Context, v3 *github.Client, user, orgName string) error {
+	_, _, err := v3.Organizations.EditOrgMembership(ctx, user, orgName, &github.Membership{Role: new("member")})
 	if err != nil {
-		return err
+		return fmt.Errorf("could not change owner %q of organization %q to a member: %w", user, orgName, err)
 	}
-
-	if query.Organization.Teams.TotalCount == 0 {
-		_, err = v3.Organizations.RemoveOrgMembership(ctx, user, orgName)
-		return err
-	}
-
-	membership, _, err := v3.Organizations.GetOrgMembership(ctx, user, orgName)
-	if err != nil {
-		return err
-	}
-
-	membership.Role = new("member")
-	_, _, err = v3.Organizations.EditOrgMembership(ctx, user, orgName, membership)
-	return err
+	return nil
 }
 
-// Owners are added through an enterprise mutation (enterpriseV4) and looked up or removed through the
-// organization (v3, v4).
-func updateAdminList(ctx context.Context, data *schema.ResourceData, orgName string, v3 *github.Client, v4, enterpriseV4 *githubv4.Client) error {
+// Owners are looked up and removed through the organization clients (v3, v4). How they are added depends on
+// the authentication, see addUsers.
+func updateAdminList(ctx context.Context, data *schema.ResourceData, meta *Owner, orgName string, v3 *github.Client, v4 *githubv4.Client) error {
 	oldSet, newSet := setChanges(data.GetChange("admin_logins"))
 	toRemove := oldSet.Difference(newSet).List()
 	toAdd := newSet.Difference(oldSet).List()
 
-	err := addUsers(ctx, data, v4, enterpriseV4, toAdd)
+	err := addUsers(ctx, data, meta, orgName, v3, v4, toAdd)
 	if err != nil {
 		return err
 	}
 
-	return removeUsers(ctx, v3, v4, toRemove, orgName)
+	return removeUsers(ctx, v3, toRemove, orgName)
 }
 
-func addUsers(ctx context.Context, data *schema.ResourceData, v4, enterpriseV4 *githubv4.Client, toAdd []any) error {
+// addUsers adds the users as owners of the organization. With a token this uses the enterprise mutation
+// addEnterpriseOrganizationMember. GitHub does not document that mutation as available to GitHub Apps, so a
+// GitHub App sets the membership through its installation on the organization instead, which needs the
+// "Members" organization permission. Outside Enterprise Managed Users this sends an invitation.
+func addUsers(ctx context.Context, data *schema.ResourceData, meta *Owner, orgName string, v3 *github.Client, v4 *githubv4.Client, toAdd []any) error {
+	if meta.appSource != nil {
+		for _, v := range toAdd {
+			user, _ := v.(string)
+			if user == "" {
+				// An empty user would edit the membership of the authenticated app instead.
+				return fmt.Errorf("admin_logins must not contain an empty login")
+			}
+			_, _, err := v3.Organizations.EditOrgMembership(ctx, user, orgName, &github.Membership{Role: new("admin")})
+			if err != nil {
+				return fmt.Errorf("could not make %q an owner of organization %q: %w", user, orgName, err)
+			}
+		}
+		return nil
+	}
+
 	if len(toAdd) != 0 {
 		var mutate struct {
 			AddEnterpriseOrganizationMember struct {
@@ -587,7 +851,7 @@ func addUsers(ctx context.Context, data *schema.ResourceData, v4, enterpriseV4 *
 		}
 
 		adminRole := githubv4.OrganizationMemberRoleAdmin
-		userIds, err := getUserIds(v4, toAdd)
+		userIds, err := getUserIds(ctx, v4, toAdd)
 		if err != nil {
 			return err
 		}
@@ -599,7 +863,7 @@ func addUsers(ctx context.Context, data *schema.ResourceData, v4, enterpriseV4 *
 			Role:           &adminRole,
 		}
 
-		err = enterpriseV4.Mutate(ctx, &mutate, input, nil)
+		err = meta.v4client.Mutate(ctx, &mutate, input, nil)
 		if err != nil {
 			return err
 		}
@@ -625,35 +889,53 @@ func updateBillingEmail(ctx context.Context, data *schema.ResourceData, orgName 
 	return nil
 }
 
-func resourceGithubEnterpriseOrganizationUpdate(data *schema.ResourceData, m any) error {
+func resourceGithubEnterpriseOrganizationUpdate(ctx context.Context, data *schema.ResourceData, m any) diag.Diagnostics {
 	meta, _ := m.(*Owner)
-	ctx := context.Background()
 	orgName := data.Get("name").(string)
+
+	if meta.appSource != nil {
+		// The plan always sets app_setup_pending to false, so check the value in state.
+		pending, _ := data.GetChange("app_setup_pending")
+		var err error
+		if pending.(bool) {
+			// Finish the setup of an organization this resource created; app_setup_pending is only set by
+			// Create, never for an existing organization.
+			err = finishAppSetup(ctx, data, meta)
+		} else {
+			err = requireAppOnOrganization(ctx, meta, orgName)
+		}
+		if err != nil {
+			// On error the SDK stores the planned values, which would record app_setup_pending = false and
+			// settings that were not applied. Keep the previous state instead, so the next apply retries.
+			data.Partial(true)
+			return diag.FromErr(err)
+		}
+	}
 
 	v3, v4, err := organizationClients(ctx, meta, orgName)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
 	err = updateDisplayName(ctx, data, v3)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
 	err = updateDescription(ctx, data, v3)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
-	err = updateAdminList(ctx, data, orgName, v3, v4, meta.v4client)
+	err = updateAdminList(ctx, data, meta, orgName, v3, v4)
 	if err != nil {
-		return err
+		return diag.FromErr(err)
 	}
 
-	return updateBillingEmail(ctx, data, orgName, v3)
+	return diag.FromErr(updateBillingEmail(ctx, data, orgName, v3))
 }
 
-func getUserIds(v4 *githubv4.Client, loginNames []any) ([]githubv4.ID, error) {
+func getUserIds(ctx context.Context, v4 *githubv4.Client, loginNames []any) ([]githubv4.ID, error) {
 	var query struct {
 		User struct {
 			ID githubv4.String
@@ -663,7 +945,7 @@ func getUserIds(v4 *githubv4.Client, loginNames []any) ([]githubv4.ID, error) {
 	var ret []githubv4.ID
 
 	for _, l := range loginNames {
-		err := v4.Query(context.Background(), &query, map[string]any{"login": githubv4.String(l.(string))})
+		err := v4.Query(ctx, &query, map[string]any{"login": githubv4.String(l.(string))})
 		if err != nil {
 			return nil, err
 		}
