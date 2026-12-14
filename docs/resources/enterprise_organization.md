@@ -44,6 +44,10 @@ With a GitHub App, owners in `admin_logins` are added through the installation o
 enterprise with managed users they become owners immediately; otherwise they receive an invitation and are
 only listed as owners after they accept it.
 
+A login that is removed from `admin_logins` loses the owner role and stays a member of the organization.
+This resource never removes a member from the organization; membership comes from teams and, with
+Enterprise Managed Users, from the identity provider.
+
 Organizations that already exist must have the app installed before they can be imported or managed. The
 app is never installed implicitly on an organization that this resource did not create: reading such an
 organization shows a warning, and updating or deleting it fails until the app is installed on it. A suspended
@@ -72,11 +76,11 @@ resource "github_enterprise_organization" "org" {
 ## Argument Reference
 
 - `enterprise_id` - (Required) The ID of the enterprise.
-- `name` - (Required) The name of the organization.
+- `name` - (Required) The name of the organization. GitHub names are case-insensitive: a difference in case only is not a change.
 - `description` - (Optional) The description of the organization.
 - `display_name` - (Optional) The display name of the organization.
 - `billing_email` - (Required) The billing email address.
-- `admin_logins` - (Required) List of organization owner usernames.
+- `admin_logins` - (Required) List of organization owner usernames. An owner that is not in the list becomes a member.
 
 ## Attributes Reference
 

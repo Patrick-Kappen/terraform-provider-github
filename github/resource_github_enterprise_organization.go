@@ -266,10 +266,12 @@ func resourceGithubEnterpriseOrganization() *schema.Resource {
 				Description: "The database ID of the organization.",
 			},
 			"name": {
-				Type:        schema.TypeString,
-				Required:    true,
-				ForceNew:    true,
-				Description: "The name of the organization.",
+				Type:     schema.TypeString,
+				Required: true,
+				ForceNew: true,
+				// GitHub logins are case-insensitive. A difference in case only must not replace the organization.
+				DiffSuppressFunc: caseInsensitive(),
+				Description:      "The name of the organization. A difference in case only is not a change.",
 			},
 			"display_name": {
 				Type:        schema.TypeString,
@@ -719,7 +721,8 @@ func getEnterpriseOrganizationId(ctx context.Context, v4 *githubv4.Client, enter
 		}
 
 		for _, node := range query.Enterprise.Organizations.Nodes {
-			if string(node.Login) == orgName {
+			// Logins are case-insensitive, but "foo" must still not match "foo-bar".
+			if strings.EqualFold(string(node.Login), orgName) {
 				return string(node.Id), nil
 			}
 		}
@@ -783,9 +786,9 @@ func updateDisplayName(ctx context.Context, data *schema.ResourceData, v4 *githu
 	return nil
 }
 
-func removeUsers(ctx context.Context, v3 *github.Client, v4 *githubv4.Client, toRemove []any, orgName string) error {
+func removeUsers(ctx context.Context, v3 *github.Client, toRemove []any, orgName string) error {
 	for _, user := range toRemove {
-		err := removeUser(ctx, v3, v4, user.(string), orgName)
+		err := removeUser(ctx, v3, user.(string), orgName)
 		if err != nil {
 			return err
 		}
@@ -793,45 +796,16 @@ func removeUsers(ctx context.Context, v3 *github.Client, v4 *githubv4.Client, to
 	return nil
 }
 
-func removeUser(ctx context.Context, v3 *github.Client, v4 *githubv4.Client, user, orgName string) error {
-	//How we remove an admin user from an enterprise organization depends on if the user is a member of any teams.
-	//If they are a member of any teams, we shouldn't delete them, instead we edit their membership role to be
-	//'MEMBER' instead of 'ADMIN'. If the user is not a member of any teams, then we remove from the org.
-
-	// First, use the v4 API to count how many teams the user is in
-	var query struct {
-		Organization struct {
-			Teams struct {
-				TotalCount githubv4.Int
-			} `graphql:"teams(first:1, userLogins:[$user])"`
-		} `graphql:"organization(login: $org)"`
-	}
-
-	err := v4.Query(
-		ctx,
-		&query,
-		map[string]any{
-			"org":  githubv4.String(orgName),
-			"user": githubv4.String(user),
-		},
-	)
+// removeUser takes the owner role from the user. The user stays a member of the organization: admin_logins
+// manages the owner role, not the membership. The membership comes from teams and, with Enterprise Managed
+// Users, from the identity provider. Removing it would also remove the access of the user to the repositories
+// of the organization, for example when the user is in no team yet.
+func removeUser(ctx context.Context, v3 *github.Client, user, orgName string) error {
+	_, _, err := v3.Organizations.EditOrgMembership(ctx, user, orgName, &github.Membership{Role: new("member")})
 	if err != nil {
-		return err
+		return fmt.Errorf("could not change owner %q of organization %q to a member: %w", user, orgName, err)
 	}
-
-	if query.Organization.Teams.TotalCount == 0 {
-		_, err = v3.Organizations.RemoveOrgMembership(ctx, user, orgName)
-		return err
-	}
-
-	membership, _, err := v3.Organizations.GetOrgMembership(ctx, user, orgName)
-	if err != nil {
-		return err
-	}
-
-	membership.Role = new("member")
-	_, _, err = v3.Organizations.EditOrgMembership(ctx, user, orgName, membership)
-	return err
+	return nil
 }
 
 // Owners are looked up and removed through the organization clients (v3, v4). How they are added depends on
@@ -846,7 +820,7 @@ func updateAdminList(ctx context.Context, data *schema.ResourceData, meta *Owner
 		return err
 	}
 
-	return removeUsers(ctx, v3, v4, toRemove, orgName)
+	return removeUsers(ctx, v3, toRemove, orgName)
 }
 
 // addUsers adds the users as owners of the organization. With a token this uses the enterprise mutation

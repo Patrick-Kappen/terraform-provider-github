@@ -1778,3 +1778,92 @@ func TestResourceGithubEnterpriseOrganizationImportThroughEnterprise(t *testing.
 		t.Errorf("name = %q, want some-awesome-org", got)
 	}
 }
+
+// A login that is removed from admin_logins loses the owner role, but stays a member of the organization,
+// also when the user is in no team. The resource never removes a membership.
+func TestRemoveUsersDemotesOwnerToMember(t *testing.T) {
+	t.Parallel()
+
+	var calls []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/orgs/some-awesome-org/memberships/hubot", func(w http.ResponseWriter, req *http.Request) {
+		body := mustRead(req.Body)
+		if req.Method != http.MethodPut || !strings.Contains(body, `"role":"member"`) {
+			t.Errorf("unexpected membership call: %s %s", req.Method, body)
+		}
+		calls = append(calls, req.Method+":hubot")
+		mustWrite(w, `{"state":"active","role":"member"}`)
+	})
+	mux.HandleFunc("/graphql", func(w http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected GraphQL call: %s", mustRead(req.Body))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected call: %s %s", req.Method, req.URL.Path)
+	})
+
+	meta, _ := newEnterpriseAppMeta(mux)
+	v3, _, err := organizationClients(context.Background(), meta, "some-awesome-org")
+	if err != nil {
+		t.Fatalf("clients: %s", err)
+	}
+
+	if err := removeUsers(context.Background(), v3, []any{"hubot"}, "some-awesome-org"); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if got, want := strings.Join(calls, ","), "PUT:hubot"; got != want {
+		t.Errorf("calls = %s, want %s", got, want)
+	}
+}
+
+// GitHub logins are case-insensitive. A name that differs in case only must not plan a replacement.
+func TestResourceGithubEnterpriseOrganizationNameCaseIsNotAChange(t *testing.T) {
+	t.Parallel()
+
+	r := resourceGithubEnterpriseOrganization()
+	state := &terraform.InstanceState{ID: "O_kgDOCg7Zxw", Attributes: map[string]string{
+		"id":             "O_kgDOCg7Zxw",
+		"enterprise_id":  "E_kgDNAbc",
+		"name":           "Some-Awesome-Org",
+		"billing_email":  "octocat@octo.cat",
+		"admin_logins.#": "0",
+	}}
+
+	for name, wantReplace := range map[string]bool{
+		"some-awesome-org": false,
+		"SOME-AWESOME-ORG": false,
+		"other-org":        true,
+	} {
+		config := terraform.NewResourceConfigRaw(map[string]any{
+			"enterprise_id": "E_kgDNAbc",
+			"name":          name,
+			"billing_email": "octocat@octo.cat",
+		})
+		diff, err := r.SimpleDiff(context.Background(), state, config, nil)
+		if err != nil {
+			t.Fatalf("diff for %q: %s", name, err)
+		}
+		gotReplace := diff != nil && diff.Attributes["name"] != nil && diff.Attributes["name"].RequiresNew
+		if gotReplace != wantReplace {
+			t.Errorf("name %q: replace = %t, want %t (diff %v)", name, gotReplace, wantReplace, diff)
+		}
+	}
+}
+
+// The import finds an organization when the login in the import ID differs in case only.
+func TestGetEnterpriseOrganizationIdIgnoresCase(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/graphql", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mustWrite(w, `{"data":{"enterprise":{"organizations":{"nodes":[{"id":"O_other","login":"Foo-Bar"},{"id":"O_foo","login":"Foo"}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`)
+	})
+
+	got, err := getEnterpriseOrganizationId(context.Background(), newTestGraphQLClient(mux), "octo-enterprise", "foo")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if got != "O_foo" {
+		t.Errorf("id = %q, want O_foo", got)
+	}
+}
