@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -173,7 +174,91 @@ func finishAppSetup(ctx context.Context, data *schema.ResourceData, meta *Owner)
 		}
 	}
 
+	if err := installAdditionalApps(ctx, data, meta, orgName); err != nil {
+		return err
+	}
+
 	return data.Set("app_setup_pending", false)
+}
+
+// installAdditionalApps installs the GitHub Apps of additional_app_slugs on the organization through the
+// enterprise, without repository access, when they are not installed yet. An existing installation, also a
+// suspended one, is not changed: the install request would unsuspend it.
+func installAdditionalApps(ctx context.Context, data *schema.ResourceData, meta *Owner, orgName string) error {
+	slugs := additionalAppSlugs(data)
+	if len(slugs) == 0 {
+		return nil
+	}
+
+	enterpriseID, _ := data.Get("enterprise_id").(string)
+	enterpriseSlug, err := getEnterpriseSlug(ctx, meta.v4client, enterpriseID)
+	if err != nil {
+		return err
+	}
+
+	installed := map[string]bool{}
+	opts := &github.ListOptions{PerPage: 100}
+	for {
+		installations, resp, err := meta.v3client.Enterprise.ListAppInstallations(ctx, enterpriseSlug, orgName, opts)
+		if err != nil {
+			return fmt.Errorf("could not list the GitHub App installations on organization %q: %w", orgName, err)
+		}
+		for _, installation := range installations {
+			installed[strings.ToLower(installation.GetAppSlug())] = true
+		}
+		if resp == nil || resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+
+	for _, slug := range slugs {
+		if installed[strings.ToLower(slug)] {
+			continue
+		}
+		app, _, err := meta.v3client.Apps.Get(ctx, slug)
+		if err != nil {
+			return fmt.Errorf("could not read GitHub App %q: %w", slug, err)
+		}
+		_, _, err = meta.v3client.Enterprise.InstallApp(ctx, enterpriseSlug, orgName, github.InstallAppRequest{
+			ClientID:            app.GetClientID(),
+			RepositorySelection: "none",
+		})
+		if err != nil {
+			return fmt.Errorf("could not install GitHub App %q on organization %q: %w", slug, orgName, err)
+		}
+		tflog.Info(ctx, "Installed an additional GitHub App on the organization", map[string]any{"org_name": orgName, "app_slug": slug})
+	}
+
+	return nil
+}
+
+// additionalAppSlugs returns the sorted slugs of additional_app_slugs.
+func additionalAppSlugs(data *schema.ResourceData) []string {
+	set, ok := data.Get("additional_app_slugs").(*schema.Set)
+	if !ok {
+		return nil
+	}
+	slugs := make([]string, 0, set.Len())
+	for _, v := range set.List() {
+		if slug, ok := v.(string); ok && slug != "" {
+			slugs = append(slugs, slug)
+		}
+	}
+	sort.Strings(slugs)
+	return slugs
+}
+
+// additionalAppsWithTokenWarning warns that additional_app_slugs has no effect without GitHub App authentication.
+func additionalAppsWithTokenWarning(data *schema.ResourceData) diag.Diagnostics {
+	if len(additionalAppSlugs(data)) == 0 {
+		return nil
+	}
+	return diag.Diagnostics{{
+		Severity: diag.Warning,
+		Summary:  "additional_app_slugs is not used",
+		Detail:   "The provider does not authenticate as a GitHub App. additional_app_slugs is used only with GitHub App authentication.",
+	}}
 }
 
 // customizeDiffEnterpriseOrganization plans the completion of an unfinished GitHub App setup, so that the
@@ -300,6 +385,14 @@ func resourceGithubEnterpriseOrganization() *schema.Resource {
 				DiffSuppressFunc: billingEmailOnlyAtCreate,
 				Description:      "The billing email address. Used only when the organization is created; a later change is ignored.",
 			},
+			"additional_app_slugs": {
+				Type:     schema.TypeSet,
+				Optional: true,
+				Elem:     &schema.Schema{Type: schema.TypeString},
+				Description: "Slugs of other GitHub Apps to install on the organization, without repository access. " +
+					"Only used when the provider authenticates as a GitHub App. A missing app is installed when the organization is created and when this list changes. " +
+					"An existing installation, also a suspended one, is not changed, and an app that is removed from the list is not uninstalled.",
+			},
 			"app_installation_id": {
 				Type:        schema.TypeInt,
 				Computed:    true,
@@ -390,6 +483,8 @@ func resourceGithubEnterpriseOrganizationCreate(ctx context.Context, data *schem
 		return nil
 	}
 
+	warnings := additionalAppsWithTokenWarning(data)
+
 	description := data.Get("description").(string)
 	if description != "" {
 		_, _, err = v3.Organizations.Edit(
@@ -407,14 +502,14 @@ func resourceGithubEnterpriseOrganizationCreate(ctx context.Context, data *schem
 			if isSAMLEnforcementError(err) {
 				detail = fmt.Sprintf("%s\n\nThe organization is kept in state. Authorize the token for SAML single sign-on and run terraform apply again to set the description.", err)
 			}
-			return diag.Diagnostics{{
+			return append(warnings, diag.Diagnostic{
 				Severity: diag.Warning,
 				Summary:  fmt.Sprintf("Organization %q was created, but its description could not be set", orgName),
 				Detail:   detail,
-			}}
+			})
 		}
 	}
-	return nil
+	return warnings
 }
 
 func resourceGithubEnterpriseOrganizationRead(ctx context.Context, data *schema.ResourceData, m any) diag.Diagnostics {
@@ -892,10 +987,13 @@ func resourceGithubEnterpriseOrganizationUpdate(ctx context.Context, data *schem
 		var err error
 		if pending.(bool) {
 			// Finish the setup of an organization this resource created; app_setup_pending is only set by
-			// Create, never for an existing organization.
+			// Create, never for an existing organization. This also installs the additional apps.
 			err = finishAppSetup(ctx, data, meta)
 		} else {
 			err = requireAppOnOrganization(ctx, meta, orgName)
+			if err == nil && data.HasChange("additional_app_slugs") {
+				err = installAdditionalApps(ctx, data, meta, orgName)
+			}
 		}
 		if err != nil {
 			// On error the SDK stores the planned values, which would record app_setup_pending = false and
@@ -921,7 +1019,14 @@ func resourceGithubEnterpriseOrganizationUpdate(ctx context.Context, data *schem
 	}
 
 	// billing_email is not updated: it is set only when the organization is created.
-	return diag.FromErr(updateAdminList(ctx, data, meta, orgName, v3, v4))
+	if err := updateAdminList(ctx, data, meta, orgName, v3, v4); err != nil {
+		return diag.FromErr(err)
+	}
+
+	if meta.appSource == nil && data.HasChange("additional_app_slugs") {
+		return additionalAppsWithTokenWarning(data)
+	}
+	return nil
 }
 
 func getUserIds(ctx context.Context, v4 *githubv4.Client, loginNames []any) ([]githubv4.ID, error) {

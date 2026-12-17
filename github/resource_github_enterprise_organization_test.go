@@ -1950,3 +1950,196 @@ func TestResourceGithubEnterpriseOrganizationUpdateDoesNotSetBillingEmail(t *tes
 		t.Errorf("billing_email = %q, want old@octo.cat", got)
 	}
 }
+
+// newAdditionalAppsHandler serves the enterprise API for some-awesome-org. listed is the JSON list of
+// installations; installs records the bodies of the install requests.
+func newAdditionalAppsHandler(t *testing.T, listed string, installStatus int) (*http.ServeMux, *[]string) {
+	t.Helper()
+
+	var installs []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/graphql", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mustWrite(w, `{"data":{"node":{"slug":"octo-enterprise"}}}`)
+	})
+	mux.HandleFunc("/orgs/some-awesome-org/installation", func(w http.ResponseWriter, req *http.Request) {
+		mustWrite(w, `{"id":42}`)
+	})
+	mux.HandleFunc("/enterprises/octo-enterprise/apps/organizations/some-awesome-org/installations", func(w http.ResponseWriter, req *http.Request) {
+		switch req.Method {
+		case http.MethodGet:
+			mustWrite(w, listed)
+		case http.MethodPost:
+			installs = append(installs, mustRead(req.Body))
+			w.WriteHeader(installStatus)
+			mustWrite(w, `{"id":7}`)
+		default:
+			t.Errorf("unexpected method %s", req.Method)
+		}
+	})
+	mux.HandleFunc("/apps/new-app", func(w http.ResponseWriter, req *http.Request) {
+		mustWrite(w, `{"slug":"new-app","client_id":"Iv23new"}`)
+	})
+	mux.HandleFunc("/apps/already-there", func(w http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected lookup of an installed app")
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected call: %s %s", req.Method, req.URL.Path)
+	})
+	return mux, &installs
+}
+
+// newAdditionalAppsDiff returns the state of an organization with the app, and a plan that sets
+// additional_app_slugs.
+func newAdditionalAppsDiff(t *testing.T, slugs []any) (*terraform.InstanceState, *terraform.InstanceDiff) {
+	t.Helper()
+	r := resourceGithubEnterpriseOrganization()
+	state := &terraform.InstanceState{ID: "O_kgDOCg7Zxw", Attributes: map[string]string{
+		"id":                     "O_kgDOCg7Zxw",
+		"enterprise_id":          "E_kgDNAbc",
+		"name":                   "some-awesome-org",
+		"billing_email":          "octocat@octo.cat",
+		"admin_logins.#":         "0",
+		"additional_app_slugs.#": "0",
+		"app_setup_pending":      "false",
+	}}
+	config := terraform.NewResourceConfigRaw(map[string]any{
+		"enterprise_id":        "E_kgDNAbc",
+		"name":                 "some-awesome-org",
+		"billing_email":        "octocat@octo.cat",
+		"additional_app_slugs": slugs,
+	})
+	diff, err := r.SimpleDiff(context.Background(), state, config, nil)
+	if err != nil {
+		t.Fatalf("diff: %s", err)
+	}
+	return state, diff
+}
+
+// A change of additional_app_slugs installs the missing apps without repository access, and skips the
+// installed ones.
+func TestResourceGithubEnterpriseOrganizationUpdateInstallsAdditionalApps(t *testing.T) {
+	t.Parallel()
+
+	mux, installs := newAdditionalAppsHandler(t, `[{"id":1,"app_slug":"provider-app"},{"id":2,"app_slug":"Already-There"}]`, http.StatusCreated)
+	meta, _ := newEnterpriseAppMeta(mux)
+
+	state, diff := newAdditionalAppsDiff(t, []any{"already-there", "new-app"})
+	newState, diags := resourceGithubEnterpriseOrganization().Apply(context.Background(), state, diff, meta)
+	if diags.HasError() {
+		t.Fatalf("unexpected error: %v", diags)
+	}
+	if len(*installs) != 1 {
+		t.Fatalf("install requests = %d, want 1: %v", len(*installs), *installs)
+	}
+	body := (*installs)[0]
+	if !strings.Contains(body, `"client_id":"Iv23new"`) || !strings.Contains(body, `"repository_selection":"none"`) {
+		t.Errorf("unexpected install request: %s", body)
+	}
+	if got := newState.Attributes["additional_app_slugs.#"]; got != "2" {
+		t.Errorf("additional_app_slugs.# = %q, want 2", got)
+	}
+}
+
+// An installation that exists is not changed, also when it is suspended: the install request would
+// unsuspend it.
+func TestResourceGithubEnterpriseOrganizationAdditionalAppsKeepSuspendedInstallation(t *testing.T) {
+	t.Parallel()
+
+	mux, installs := newAdditionalAppsHandler(t, `[{"id":3,"app_slug":"new-app","suspended_at":"2026-11-01T00:00:00Z"}]`, http.StatusCreated)
+	meta, _ := newEnterpriseAppMeta(mux)
+
+	state, diff := newAdditionalAppsDiff(t, []any{"new-app"})
+	if _, diags := resourceGithubEnterpriseOrganization().Apply(context.Background(), state, diff, meta); diags.HasError() {
+		t.Fatalf("unexpected error: %v", diags)
+	}
+	if len(*installs) != 0 {
+		t.Errorf("install requests = %v, want none", *installs)
+	}
+}
+
+// When the install fails, the state keeps the previous list, so the next apply tries again.
+func TestResourceGithubEnterpriseOrganizationAdditionalAppsFailureKeepsPreviousState(t *testing.T) {
+	t.Parallel()
+
+	mux, _ := newAdditionalAppsHandler(t, `[]`, http.StatusUnprocessableEntity)
+	meta, _ := newEnterpriseAppMeta(mux)
+
+	state, diff := newAdditionalAppsDiff(t, []any{"new-app"})
+	newState, diags := resourceGithubEnterpriseOrganization().Apply(context.Background(), state, diff, meta)
+	if !diags.HasError() || !strings.Contains(diags[0].Summary, `could not install GitHub App "new-app"`) {
+		t.Fatalf("expected an install error, got %v", diags)
+	}
+	if got := newState.Attributes["additional_app_slugs.#"]; got != "0" {
+		t.Errorf("additional_app_slugs.# = %q, want 0", got)
+	}
+}
+
+// Without a change of additional_app_slugs, Update does not call the enterprise installation API.
+func TestResourceGithubEnterpriseOrganizationUpdateWithoutAdditionalAppsChange(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/orgs/some-awesome-org/installation", func(w http.ResponseWriter, req *http.Request) {
+		mustWrite(w, `{"id":42}`)
+	})
+	mux.HandleFunc("/orgs/some-awesome-org/memberships/octocat", func(w http.ResponseWriter, req *http.Request) {
+		mustWrite(w, `{"state":"active","role":"admin"}`)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected call: %s %s", req.Method, req.URL.Path)
+	})
+	meta, _ := newEnterpriseAppMeta(mux)
+
+	if diags := resourceGithubEnterpriseOrganizationUpdate(context.Background(), newAdminUpdateData(t), meta); diags.HasError() {
+		t.Fatalf("unexpected error: %v", diags)
+	}
+}
+
+// The setup of a new organization installs the additional apps too.
+func TestFinishAppSetupInstallsAdditionalApps(t *testing.T) {
+	t.Parallel()
+
+	mux, installs := newAdditionalAppsHandler(t, `[{"id":1,"app_slug":"provider-app"}]`, http.StatusCreated)
+	meta, _ := newEnterpriseAppMeta(mux)
+
+	data := schema.TestResourceDataRaw(t, resourceGithubEnterpriseOrganization().Schema, map[string]any{
+		"enterprise_id":        "E_kgDNAbc",
+		"name":                 "some-awesome-org",
+		"billing_email":        "octocat@octo.cat",
+		"additional_app_slugs": []any{"new-app"},
+	})
+	data.SetId("O_kgDOCg7Zxw")
+
+	if err := finishAppSetup(context.Background(), data, meta); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if len(*installs) != 1 || !strings.Contains((*installs)[0], `"client_id":"Iv23new"`) {
+		t.Errorf("install requests = %v, want one for new-app", *installs)
+	}
+	if pending, ok := data.Get("app_setup_pending").(bool); !ok || pending {
+		t.Errorf("app_setup_pending = %v, want false", data.Get("app_setup_pending"))
+	}
+}
+
+// With a token, additional_app_slugs is not used, and Update warns.
+func TestResourceGithubEnterpriseOrganizationAdditionalAppsWithTokenWarns(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected call: %s %s", req.Method, req.URL.Path)
+	})
+	v3, _ := github.NewClient(github.WithHTTPClient(&http.Client{Transport: localRoundTripper{handler: mux}}))
+	meta := &Owner{v3client: v3, v4client: newTestGraphQLClient(mux), maxPerPage: 100}
+
+	state, diff := newAdditionalAppsDiff(t, []any{"new-app"})
+	data, err := schema.InternalMap(resourceGithubEnterpriseOrganization().Schema).Data(state, diff)
+	if err != nil {
+		t.Fatalf("data: %s", err)
+	}
+	diags := resourceGithubEnterpriseOrganizationUpdate(context.Background(), data, meta)
+	if diags.HasError() || len(diags) != 1 || !strings.Contains(diags[0].Summary, "additional_app_slugs is not used") {
+		t.Fatalf("expected one warning, got %v", diags)
+	}
+}
