@@ -79,7 +79,7 @@ resource "github_enterprise_organization" "org" {
 - `name` - (Required) The name of the organization. GitHub names are case-insensitive: a difference in case only is not a change.
 - `description` - (Optional) The description of the organization.
 - `display_name` - (Optional) The display name of the organization.
-- `billing_email` - (Required) The billing email address.
+- `billing_email` - (Required) The billing email address. It is used only when the organization is created. A later change is not a change: the billing contacts of an enterprise organization are managed at the enterprise level, and a GitHub App cannot change the billing email.
 - `admin_logins` - (Required) List of organization owner usernames. An owner that is not in the list becomes a member.
 
 ## Attributes Reference

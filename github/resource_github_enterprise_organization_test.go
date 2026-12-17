@@ -1867,3 +1867,86 @@ func TestGetEnterpriseOrganizationIdIgnoresCase(t *testing.T) {
 		t.Errorf("id = %q, want O_foo", got)
 	}
 }
+
+// The billing email is used only when the organization is created. A change for an existing organization is
+// not a change: a GitHub App cannot change it, and the billing contacts are managed at the enterprise level.
+func TestResourceGithubEnterpriseOrganizationBillingEmailOnlyAtCreate(t *testing.T) {
+	t.Parallel()
+
+	r := resourceGithubEnterpriseOrganization()
+	config := terraform.NewResourceConfigRaw(map[string]any{
+		"enterprise_id": "E_kgDNAbc",
+		"name":          "some-awesome-org",
+		"billing_email": "new@octo.cat",
+	})
+
+	created, err := r.SimpleDiff(context.Background(), nil, config, nil)
+	if err != nil {
+		t.Fatalf("diff for a new organization: %s", err)
+	}
+	if created == nil || created.Attributes["billing_email"] == nil || created.Attributes["billing_email"].New != "new@octo.cat" {
+		t.Fatalf("expected billing_email in the plan of a new organization, got %v", created)
+	}
+
+	state := &terraform.InstanceState{ID: "O_kgDOCg7Zxw", Attributes: map[string]string{
+		"id":             "O_kgDOCg7Zxw",
+		"enterprise_id":  "E_kgDNAbc",
+		"name":           "some-awesome-org",
+		"billing_email":  "old@octo.cat",
+		"admin_logins.#": "0",
+	}}
+	existing, err := r.SimpleDiff(context.Background(), state, config, nil)
+	if err != nil {
+		t.Fatalf("diff for an existing organization: %s", err)
+	}
+	if existing != nil && existing.Attributes["billing_email"] != nil {
+		t.Errorf("expected no billing_email change for an existing organization, got %v", existing.Attributes["billing_email"])
+	}
+}
+
+// Update never sends the billing email, also when other fields change.
+func TestResourceGithubEnterpriseOrganizationUpdateDoesNotSetBillingEmail(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/orgs/some-awesome-org/installation", func(w http.ResponseWriter, req *http.Request) {
+		mustWrite(w, `{"id":42}`)
+	})
+	mux.HandleFunc("/orgs/some-awesome-org", func(w http.ResponseWriter, req *http.Request) {
+		body := mustRead(req.Body)
+		if strings.Contains(body, "billing_email") {
+			t.Errorf("unexpected billing_email in %s %s: %s", req.Method, req.URL.Path, body)
+		}
+		mustWrite(w, `{"login":"some-awesome-org"}`)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected call: %s %s", req.Method, req.URL.Path)
+	})
+	meta, _ := newEnterpriseAppMeta(mux)
+
+	r := resourceGithubEnterpriseOrganization()
+	state := &terraform.InstanceState{ID: "O_kgDOCg7Zxw", Attributes: map[string]string{
+		"id":             "O_kgDOCg7Zxw",
+		"enterprise_id":  "E_kgDNAbc",
+		"name":           "some-awesome-org",
+		"billing_email":  "old@octo.cat",
+		"admin_logins.#": "0",
+	}}
+	config := terraform.NewResourceConfigRaw(map[string]any{
+		"enterprise_id": "E_kgDNAbc",
+		"name":          "some-awesome-org",
+		"description":   "Created with terraform",
+		"billing_email": "new@octo.cat",
+	})
+	diff, err := r.SimpleDiff(context.Background(), state, config, nil)
+	if err != nil {
+		t.Fatalf("diff: %s", err)
+	}
+	newState, diags := r.Apply(context.Background(), state, diff, meta)
+	if diags.HasError() {
+		t.Fatalf("unexpected error: %v", diags)
+	}
+	if got := newState.Attributes["billing_email"]; got != "old@octo.cat" {
+		t.Errorf("billing_email = %q, want old@octo.cat", got)
+	}
+}

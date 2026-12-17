@@ -292,9 +292,13 @@ func resourceGithubEnterpriseOrganization() *schema.Resource {
 				},
 			},
 			"billing_email": {
-				Type:        schema.TypeString,
-				Required:    true,
-				Description: "The billing email address.",
+				Type:     schema.TypeString,
+				Required: true,
+				// GitHub uses the billing email when it creates the organization. After that, the billing
+				// contacts of an enterprise organization are managed at the enterprise level, and a GitHub App
+				// cannot change the billing email (422). A change for an existing organization is not a change.
+				DiffSuppressFunc: billingEmailOnlyAtCreate,
+				Description:      "The billing email address. Used only when the organization is created; a later change is ignored.",
 			},
 			"app_installation_id": {
 				Type:        schema.TypeInt,
@@ -872,21 +876,10 @@ func addUsers(ctx context.Context, data *schema.ResourceData, meta *Owner, orgNa
 	return nil
 }
 
-func updateBillingEmail(ctx context.Context, data *schema.ResourceData, orgName string, v3 *github.Client) error {
-	oldBilling, newBilling := stringChanges(data.GetChange("billing_email"))
-	if oldBilling != newBilling {
-		_, _, err := v3.Organizations.Edit(
-			ctx,
-			orgName,
-			&github.Organization{
-				BillingEmail: &newBilling,
-			},
-		)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+// billingEmailOnlyAtCreate suppresses a change of billing_email for an organization that exists. The
+// billing email is set only when the organization is created.
+func billingEmailOnlyAtCreate(_, _, _ string, data *schema.ResourceData) bool {
+	return data.Id() != ""
 }
 
 func resourceGithubEnterpriseOrganizationUpdate(ctx context.Context, data *schema.ResourceData, m any) diag.Diagnostics {
@@ -927,12 +920,8 @@ func resourceGithubEnterpriseOrganizationUpdate(ctx context.Context, data *schem
 		return diag.FromErr(err)
 	}
 
-	err = updateAdminList(ctx, data, meta, orgName, v3, v4)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diag.FromErr(updateBillingEmail(ctx, data, orgName, v3))
+	// billing_email is not updated: it is set only when the organization is created.
+	return diag.FromErr(updateAdminList(ctx, data, meta, orgName, v3, v4))
 }
 
 func getUserIds(ctx context.Context, v4 *githubv4.Client, loginNames []any) ([]githubv4.ID, error) {
