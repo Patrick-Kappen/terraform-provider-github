@@ -10,7 +10,9 @@ description: |-
 {{ .Description | trimspace }}
 
 ~> **Note:** Enterprise rulesets require an enterprise plan and a token with the
-`admin:enterprise` scope. Rules are target specific — `branch` and `tag` targets accept
+`admin:enterprise` scope, or a GitHub App installed on the enterprise with the enterprise permission
+"Enterprise Ruleset" (write). With a GitHub App, configure the provider with the installation of the app on the
+enterprise, as for `github_enterprise_organization`, with the default `legacy_client = true`. Rules are target specific — `branch` and `tag` targets accept
 the ref rules, `push` targets the file content rules, and `repository` targets the
 `repository_*` rules. Using a rule the target does not support fails at plan time.
 
