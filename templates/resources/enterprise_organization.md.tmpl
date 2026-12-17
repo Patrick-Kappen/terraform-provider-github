@@ -58,6 +58,17 @@ is kept in state with `app_setup_pending = true`, and the next `terraform apply`
 the remaining settings. Destroying such an organization installs the app first, because the app can only
 delete the organization through that installation.
 
+### Other GitHub Apps on a new organization
+
+`additional_app_slugs` installs other GitHub Apps of the enterprise on the organization, through the enterprise
+installation and without repository access. For example a read-only app for plans. The apps must not request
+repository permissions.
+
+- A missing app is installed when the organization is created, and when the list changes.
+- An existing installation is not changed. A suspended installation stays suspended.
+- An app that is removed from the list is not uninstalled.
+- The resource does not read the installations: an installation that is removed later is not detected.
+
 ## Example Usage
 
 ```hcl
@@ -79,8 +90,9 @@ resource "github_enterprise_organization" "org" {
 - `name` - (Required) The name of the organization. GitHub names are case-insensitive: a difference in case only is not a change.
 - `description` - (Optional) The description of the organization.
 - `display_name` - (Optional) The display name of the organization.
-- `billing_email` - (Required) The billing email address.
+- `billing_email` - (Required) The billing email address. It is used only when the organization is created. A later change is not a change: the billing contacts of an enterprise organization are managed at the enterprise level, and a GitHub App cannot change the billing email.
 - `admin_logins` - (Required) List of organization owner usernames. An owner that is not in the list becomes a member.
+- `additional_app_slugs` - (Optional) Slugs of other GitHub Apps to install on the organization, without repository access. Only used when the provider authenticates as a GitHub App. See [Other GitHub Apps on a new organization](#other-github-apps-on-a-new-organization).
 
 ## Attributes Reference
 
