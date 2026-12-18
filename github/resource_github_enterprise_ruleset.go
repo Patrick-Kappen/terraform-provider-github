@@ -908,7 +908,7 @@ func resourceGithubEnterpriseRulesetRead(ctx context.Context, d *schema.Resource
 	if err := d.Set("enforcement", ruleset.Enforcement); err != nil {
 		return diag.FromErr(err)
 	}
-	if err := d.Set("bypass_actors", flattenBypassActors(ctx, ruleset.BypassActors)); err != nil {
+	if err := setBypassActorsFromResponse(ctx, d, ruleset.BypassActors); err != nil {
 		return diag.FromErr(err)
 	}
 	if err := d.Set("conditions", flattenConditions(ctx, ruleset.GetConditions(), rulesetLevelEnterprise)); err != nil {
