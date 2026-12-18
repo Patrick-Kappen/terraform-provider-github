@@ -1595,6 +1595,8 @@ func TestResourceGithubEnterpriseOrganizationPlansPendingAppSetup(t *testing.T) 
 		"billing_email":     "octocat@octo.cat",
 		"admin_logins.#":    "0",
 		"app_setup_pending": "true",
+		// Read sets an empty list (see TestResourceGithubEnterpriseOrganizationReadSetsEmptyPendingApps).
+		"additional_app_slugs_pending.#": "0",
 	}}
 	config := terraform.NewResourceConfigRaw(map[string]any{
 		"enterprise_id": "E_kgDNAbc",
@@ -2058,8 +2060,10 @@ func TestResourceGithubEnterpriseOrganizationAdditionalAppsKeepSuspendedInstalla
 	}
 }
 
-// When the install fails, the state keeps the previous list, so the next apply tries again.
-func TestResourceGithubEnterpriseOrganizationAdditionalAppsFailureKeepsPreviousState(t *testing.T) {
+// When the install fails, additional_app_slugs_pending records the app, so the next apply tries again. The state
+// cannot keep the previous additional_app_slugs: through the gRPC server, the SDK stores the planned set (see
+// TestResourceGithubEnterpriseOrganizationAdditionalAppsRetryAfterFailure).
+func TestResourceGithubEnterpriseOrganizationAdditionalAppsFailureRecordsPendingApps(t *testing.T) {
 	t.Parallel()
 
 	mux, _ := newAdditionalAppsHandler(t, `[]`, http.StatusUnprocessableEntity)
@@ -2070,8 +2074,8 @@ func TestResourceGithubEnterpriseOrganizationAdditionalAppsFailureKeepsPreviousS
 	if !diags.HasError() || !strings.Contains(diags[0].Summary, `could not install GitHub App "new-app"`) {
 		t.Fatalf("expected an install error, got %v", diags)
 	}
-	if got := newState.Attributes["additional_app_slugs.#"]; got != "0" {
-		t.Errorf("additional_app_slugs.# = %q, want 0", got)
+	if got := newState.Attributes["additional_app_slugs_pending.#"]; got != "1" || newState.Attributes["additional_app_slugs_pending.0"] != "new-app" {
+		t.Errorf("additional_app_slugs_pending = %v, want [new-app]", newState.Attributes)
 	}
 }
 
