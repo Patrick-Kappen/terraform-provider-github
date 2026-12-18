@@ -260,6 +260,7 @@ func NewProvider(version, commit string) func() *schema.Provider {
 				"github_actions_organization_workflow_permissions":                      resourceGithubActionsOrganizationWorkflowPermissions(),
 				"github_enterprise_security_analysis_settings":                          resourceGithubEnterpriseSecurityAnalysisSettings(),
 				"github_enterprise_ruleset":                                             resourceGithubEnterpriseRuleset(),
+				"github_enterprise_custom_property":                                     resourceGithubEnterpriseCustomProperty(),
 				"github_workflow_repository_permissions":                                resourceGithubWorkflowRepositoryPermissions(),
 			},
 
@@ -344,6 +345,7 @@ func NewProvider(version, commit string) func() *schema.Provider {
 				"github_enterprise":                                                     dataSourceGithubEnterprise(),
 				"github_enterprise_organizations":                                       dataSourceGithubEnterpriseOrganizations(),
 				"github_enterprise_ruleset":                                             dataSourceGithubEnterpriseRuleset(),
+				"github_enterprise_custom_properties":                                   dataSourceGithubEnterpriseCustomProperties(),
 				"github_repository_environment_deployment_policies":                     dataSourceGithubRepositoryEnvironmentDeploymentPolicies(),
 			},
 
