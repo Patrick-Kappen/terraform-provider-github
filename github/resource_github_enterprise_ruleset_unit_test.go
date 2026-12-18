@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -20,6 +21,9 @@ type fakeEnterpriseRulesets struct {
 	rulesets map[int64]map[string]any
 	nextID   int64
 	calls    []string
+	// bypassActorsOnRead changes the bypass actors in a read: "" returns them, "omit" leaves out the field, as
+	// GitHub does for a caller that may not see them, and "empty" returns an empty list.
+	bypassActorsOnRead string
 }
 
 func newFakeEnterpriseRulesets(t *testing.T) (*fakeEnterpriseRulesets, *http.ServeMux) {
@@ -57,7 +61,14 @@ func newFakeEnterpriseRulesets(t *testing.T) (*fakeEnterpriseRulesets, *http.Ser
 		case http.MethodGet:
 			f.calls = append(f.calls, "read")
 			w.Header().Set("ETag", `"etag-1"`)
-			body, _ := json.Marshal(ruleset)
+			out := maps.Clone(ruleset)
+			switch f.bypassActorsOnRead {
+			case "omit":
+				delete(out, "bypass_actors")
+			case "empty":
+				out["bypass_actors"] = []any{}
+			}
+			body, _ := json.Marshal(out)
 			mustWrite(w, string(body))
 		case http.MethodPut:
 			f.calls = append(f.calls, "update")
@@ -338,6 +349,55 @@ func TestResourceGithubOrganizationRulesetRoundTripAfterSharedHelpers(t *testing
 			}
 			if diff != nil && len(diff.Attributes) != 0 {
 				t.Errorf("expected no changes after create and refresh, got %v", diff.Attributes)
+			}
+		})
+	}
+}
+
+// GitHub leaves out bypass_actors when the caller may not see them, for example the installation token of a
+// GitHub App and an enterprise ruleset. The refresh keeps them, so that the plan does not add them again. An
+// empty list in the response is a real change.
+func TestResourceGithubEnterpriseRulesetKeepsBypassActorsWhenNotReturned(t *testing.T) {
+	t.Parallel()
+
+	for mode, wantDiff := range map[string]bool{"omit": false, "empty": true} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+
+			fake, mux := newFakeEnterpriseRulesets(t)
+			meta := newEnterpriseRulesetMeta(mux)
+			r := resourceGithubEnterpriseRuleset()
+			ctx := context.Background()
+
+			config := terraform.NewResourceConfigRaw(baselineRulesetConfig("evaluate", 1))
+			diff, err := r.SimpleDiff(ctx, nil, config, meta)
+			if err != nil {
+				t.Fatalf("diff for create: %s", err)
+			}
+			state, diags := r.Apply(ctx, nil, diff, meta)
+			if diags.HasError() {
+				t.Fatalf("create: %v", diags)
+			}
+
+			fake.mu.Lock()
+			fake.bypassActorsOnRead = mode
+			fake.mu.Unlock()
+
+			// A new etag in the state is not needed: the fake does not answer 304.
+			state, diags = r.RefreshWithoutUpgrade(ctx, state, meta)
+			if diags.HasError() {
+				t.Fatalf("refresh: %v", diags)
+			}
+			diff, err = r.SimpleDiff(ctx, state, config, meta)
+			if err != nil {
+				t.Fatalf("diff after refresh: %s", err)
+			}
+			gotDiff := diff != nil && len(diff.Attributes) != 0
+			if gotDiff != wantDiff {
+				t.Errorf("diff after refresh = %v, want a diff: %t", diff, wantDiff)
+			}
+			if !wantDiff && state.Attributes["bypass_actors.#"] != "1" {
+				t.Errorf("bypass_actors.# = %q, want 1", state.Attributes["bypass_actors.#"])
 			}
 		})
 	}

@@ -204,6 +204,18 @@ func expandBypassActors(input []any) []*github.BypassActor {
 	return bypassActors
 }
 
+// setBypassActorsFromResponse sets bypass_actors from the ruleset in an API response. GitHub leaves out the
+// field when the caller may not see the bypass actors, for example the installation token of a GitHub App and
+// an enterprise ruleset. Then the state keeps its value: an empty list would plan the bypass actors again on
+// each run. An empty list in the response ([]) is a real empty list.
+func setBypassActorsFromResponse(ctx context.Context, d *schema.ResourceData, bypassActors []*github.BypassActor) error {
+	if bypassActors == nil {
+		tflog.Warn(ctx, "The API response has no bypass_actors; the caller may not see them. Keeping bypass_actors as they are in the state.")
+		return nil
+	}
+	return d.Set("bypass_actors", flattenBypassActors(ctx, bypassActors))
+}
+
 func flattenBypassActors(ctx context.Context, bypassActors []*github.BypassActor) []any {
 	tflog.Debug(ctx, "Flattening bypass actors", map[string]any{"count_bypass_actors": len(bypassActors)})
 
