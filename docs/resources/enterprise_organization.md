@@ -65,9 +65,26 @@ installation and without repository access. For example a read-only app for plan
 repository permissions.
 
 - A missing app is installed when the organization is created, and when the list changes.
+- The install request needs the client ID of the app. Set it in `additional_app_client_ids`. Without it, the
+  provider reads the app by its slug (`GET /apps/{slug}`), which works only for an app that its token can see.
+  GitHub returns 404 for an enterprise-owned private app to an installation token: such an app needs its
+  client ID.
+- When an install fails, the apply fails, and `additional_app_slugs_pending` lists the apps that are not
+  installed. The next plan shows a change, also without a change of the configuration, and the next apply
+  tries again.
 - An existing installation is not changed. A suspended installation stays suspended.
 - An app that is removed from the list is not uninstalled.
 - The resource does not read the installations: an installation that is removed later is not detected.
+
+```hcl
+resource "github_enterprise_organization" "org" {
+  # ...
+  additional_app_slugs = ["platform-plan-app"]
+  additional_app_client_ids = {
+    "platform-plan-app" = "Iv23exampleclientid"
+  }
+}
+```
 
 ## Example Usage
 
@@ -93,6 +110,7 @@ resource "github_enterprise_organization" "org" {
 - `billing_email` - (Required) The billing email address. It is used only when the organization is created. A later change is not a change: the billing contacts of an enterprise organization are managed at the enterprise level, and a GitHub App cannot change the billing email.
 - `admin_logins` - (Required) List of organization owner usernames. An owner that is not in the list becomes a member.
 - `additional_app_slugs` - (Optional) Slugs of other GitHub Apps to install on the organization, without repository access. Only used when the provider authenticates as a GitHub App. See [Other GitHub Apps on a new organization](#other-github-apps-on-a-new-organization).
+- `additional_app_client_ids` - (Optional) The client IDs of the apps of `additional_app_slugs`, by slug. The provider uses the client ID to install an app. An enterprise-owned private app needs it. The client ID is not secret: it is on the page of the app.
 
 ## Attributes Reference
 
@@ -102,6 +120,7 @@ The following additional attributes are exported:
 - `database_id` - The ID of the organization.
 - `app_installation_id` - The ID of the installation of the provider's GitHub App on the organization. Only set when the provider authenticates as a GitHub App.
 - `app_setup_pending` - Whether the GitHub App could not yet be set up on the organization after it was created. The next apply finishes the setup.
+- `additional_app_slugs_pending` - The apps of `additional_app_slugs` that the last apply could not install. When it is not empty, the next plan shows a change, and the next apply tries again.
 
 ## Import
 
