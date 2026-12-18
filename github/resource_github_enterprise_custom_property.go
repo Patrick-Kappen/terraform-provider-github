@@ -97,9 +97,10 @@ func listEnterpriseCustomProperties(ctx context.Context, client *github.Client, 
 	return properties, nil
 }
 
-func isGitHubStatus(err error, status int) bool {
+// isGitHubNotFound reports whether err is a 404 response of the GitHub API.
+func isGitHubNotFound(err error) bool {
 	ghErr, ok := errors.AsType[*github.ErrorResponse](err)
-	return ok && ghErr.Response != nil && ghErr.Response.StatusCode == status
+	return ok && ghErr.Response != nil && ghErr.Response.StatusCode == http.StatusNotFound
 }
 
 func resourceGithubEnterpriseCustomProperty() *schema.Resource {
@@ -264,7 +265,7 @@ func resourceGithubEnterpriseCustomPropertyCreate(ctx context.Context, d *schema
 	switch {
 	case err == nil:
 		return diag.Errorf("the custom property %q exists already in enterprise %q: import it with the ID %q", propertyName, enterpriseSlug, enterpriseSlug+idSeparator+propertyName)
-	case !isGitHubStatus(err, http.StatusNotFound):
+	case !isGitHubNotFound(err):
 		return diag.Errorf("could not check custom property %q of enterprise %q: %s", propertyName, enterpriseSlug, err)
 	}
 
@@ -298,7 +299,7 @@ func resourceGithubEnterpriseCustomPropertyRead(ctx context.Context, d *schema.R
 
 	property, err := getEnterpriseCustomProperty(ctx, meta.v3client, enterpriseSlug, propertyName)
 	if err != nil {
-		if isGitHubStatus(err, http.StatusNotFound) {
+		if isGitHubNotFound(err) {
 			tflog.Info(ctx, "Removing enterprise custom property from state because it no longer exists in GitHub", map[string]any{
 				"enterprise_slug": enterpriseSlug,
 				"property_name":   propertyName,
@@ -407,7 +408,7 @@ func resourceGithubEnterpriseCustomPropertyDelete(ctx context.Context, d *schema
 	})
 
 	if _, err := deleteEnterpriseCustomProperty(ctx, meta.v3client, enterpriseSlug, propertyName); err != nil {
-		if isGitHubStatus(err, http.StatusNotFound) {
+		if isGitHubNotFound(err) {
 			return nil
 		}
 		return diag.Errorf("could not delete custom property %q of enterprise %q: %s", propertyName, enterpriseSlug, err)
