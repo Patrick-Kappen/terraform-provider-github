@@ -1,0 +1,51 @@
+---
+page_title: "{{.Name}} ({{.Type}}) - {{.RenderedProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+{{ .Description | trimspace }}
+
+~> **Note:** Enterprise custom properties require an enterprise plan and a token with the `admin:enterprise`
+scope, or a GitHub App installed on the enterprise with the enterprise permission "Custom properties" (write;
+read for a plan). With a GitHub App, configure the provider with the installation of the app on the enterprise,
+as for `github_enterprise_organization`, with the default `legacy_client = true`.
+
+~> **Warning:** A delete of the property, or a change of `property_name`, removes the property and its values
+from all repositories of the enterprise. Enterprise rulesets that select repositories by the property then
+select other repositories.
+
+The create fails when a property with the same name exists already. Import the property first. A change of
+`value_type` is sent to GitHub as an update; GitHub can refuse it.
+
+{{ if .HasExamples -}}
+## Example Usage
+
+{{- range .ExampleFiles }}
+
+{{ tffile . }}
+{{- end }}
+{{- end }}
+
+{{ .SchemaMarkdown | trimspace }}
+{{- if or .HasImport .HasImportIDConfig .HasImportIdentityConfig }}
+
+## Import
+
+Enterprise custom properties are imported using `<enterprise_slug>:<property_name>`.
+{{- end }}
+{{- if .HasImportIDConfig }}
+
+In Terraform v1.5.0 and later, the [`import` block](https://developer.hashicorp.com/terraform/language/import) can be used with the `id` attribute, for example:
+
+{{tffile .ImportIDConfigFile }}
+{{- end }}
+{{- if .HasImport }}
+
+The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
+
+{{codefile "shell" .ImportFile }}
+{{- end }}
